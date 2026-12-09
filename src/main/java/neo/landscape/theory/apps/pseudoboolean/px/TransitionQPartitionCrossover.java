@@ -81,6 +81,19 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
     // Window limit for transition sweep (0.0: full sweep [0, 1])
     private double delta = 0.0;
 
+    // Optional per-crossover diagnostic statistics (disabled by default for zero overhead)
+    private boolean statsEnabled = false;
+    private int lastUnanimousCount = 0;
+    private int lastTradeOffCount = 0;
+    private int lastSweepPointsCount = 0;
+    private int lastExactSweepND = 0;
+    private int lastExactAllMopxND = 0;
+    private double[] diagSweepFlat;
+    private int diagSweepCount = 0;
+    private double[] diagAllFlat;
+    private int diagAllCount = 0;
+    private int[] diagNdIdx;
+
     /**
      * Constructs a TransitionQPartitionCrossover operator for the given landscape.
      *
@@ -150,6 +163,74 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
      */
     public void setDelta(double delta) {
         this.delta = delta;
+    }
+
+    /**
+     * Enables or disables lightweight per-crossover diagnostic statistics (disabled by default).
+     *
+     * @param statsEnabled true to compute exact per-crossover component and ND counts
+     */
+    public void setStatsEnabled(boolean statsEnabled) {
+        this.statsEnabled = statsEnabled;
+        if (statsEnabled && this.diagSweepFlat == null) {
+            int initPts = 256;
+            this.diagSweepFlat = new double[initPts * numObjectives];
+            this.diagAllFlat = new double[initPts * 2 * numObjectives];
+            this.diagNdIdx = new int[initPts * 2];
+        }
+    }
+
+    public boolean isStatsEnabled() {
+        return statsEnabled;
+    }
+
+    public int getLastUnanimousCount() {
+        return lastUnanimousCount;
+    }
+
+    public int getLastTradeOffCount() {
+        return lastTradeOffCount;
+    }
+
+    public int getLastSweepPointsCount() {
+        return lastSweepPointsCount;
+    }
+
+    public int getLastExactSweepND() {
+        return lastExactSweepND;
+    }
+
+    public int getLastExactAllMopxND() {
+        return lastExactAllMopxND;
+    }
+
+    java.util.List<double[]> getDiagSweepPoints() {
+        return extractDiagList(diagSweepFlat, diagSweepCount);
+    }
+
+    java.util.List<double[]> getDiagAllPoints() {
+        return extractDiagList(diagAllFlat, diagAllCount);
+    }
+
+    private java.util.List<double[]> extractDiagList(double[] flat, int count) {
+        java.util.ArrayList<double[]> list = new java.util.ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            int off = i * numObjectives;
+            list.add(Arrays.copyOfRange(flat, off, off + numObjectives));
+        }
+        return list;
+    }
+
+    double[] getDeltaRawObjsFlat() {
+        return deltaRawObjsFlat;
+    }
+
+    boolean[] getPickedBlue() {
+        return pickedBlue;
+    }
+
+    double[] getBestRawObjs() {
+        return bestRawObjs;
     }
 
     /**
@@ -233,6 +314,11 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
     private void sweepTransitions(PBSolution red) {
         evaluateFullRawObjs(red, bestRawObjs);
 
+        if (statsEnabled) {
+            diagSweepCount = 0;
+            diagAllCount = 0;
+        }
+
         // A. Baseline: compute and archive the exact optimal solution for active weights
         for (int c = 0; c < numberOfComponents; c++) {
             if (pickedBlue[c]) {
@@ -243,6 +329,10 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
             }
         }
         archive.reportSolutionToArchive(bestRawObjs);
+        if (statsEnabled) {
+            recordDiagSweepPoint(bestRawObjs);
+            recordDiagAllPoint(bestRawObjs);
+        }
 
         // B. QPX Baseline: archive Hamming-1 neighbor deviations using zero-allocation buffer
         for (int c = 0; c < numberOfComponents; c++) {
@@ -252,10 +342,14 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
                 candidateBuffer[m] = bestRawObjs[m] + sign * deltaRawObjsFlat[flatOffset + m];
             }
             archive.reportSolutionToArchive(candidateBuffer);
+            if (statsEnabled) {
+                recordDiagAllPoint(candidateBuffer);
+            }
         }
 
         // C. Directional Transition Sweeps towards each simplex basis vertex e_target
         double maxT = (delta > 0.0) ? Math.min(1.0, delta) : 1.0;
+        int sweepFlips = 0;
 
         for (int targetM = 0; targetM < numObjectives; targetM++) {
             int rayTradeOffCount = 0;
@@ -269,11 +363,11 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
                 // If Blue is currently picked, flipping to Red improves targetM iff dm < 0
                 // If Red is currently picked, flipping to Blue improves targetM iff dm > 0
                 boolean canImproveTarget = (pickedBlue[c] && dm < 0) || (!pickedBlue[c] && dm > 0);
-                if (canImproveTarget && Math.abs(d0) > 1e-9) {
+                if (canImproveTarget) {
                     double absD0 = Math.abs(d0);
                     double absDm = Math.abs(dm);
-                    double tStar = absD0 / (absD0 + absDm);
-                    if (tStar > 0.0 && tStar <= maxT) {
+                    double tStar = (absD0 <= 1e-9) ? 0.0 : (absD0 / (absD0 + absDm));
+                    if (tStar <= maxT) {
                         tradeOffCompIndex[rayTradeOffCount] = c;
                         transitionWeights[rayTradeOffCount] = tStar;
                         rayTradeOffCount++;
@@ -283,6 +377,7 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
 
             if (rayTradeOffCount > 0) {
                 quickSort(tradeOffCompIndex, transitionWeights, 0, rayTradeOffCount - 1);
+                sweepFlips += rayTradeOffCount;
 
                 System.arraycopy(bestRawObjs, 0, candidateBuffer, 0, numObjectives);
                 for (int i = 0; i < rayTradeOffCount; i++) {
@@ -293,14 +388,106 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
                         candidateBuffer[m] += flipSign * deltaRawObjsFlat[flatOffset + m];
                     }
                     archive.reportSolutionToArchive(candidateBuffer);
+                    if (statsEnabled) {
+                        recordDiagSweepPoint(candidateBuffer);
+                        recordDiagAllPoint(candidateBuffer);
+                    }
                 }
             }
         }
+
+        if (statsEnabled) {
+            int tradeOff = 0;
+            for (int c = 0; c < numberOfComponents; c++) {
+                int flatOffset = c * numObjectives;
+                boolean hasPos = false;
+                boolean hasNeg = false;
+                for (int m = 0; m < numObjectives; m++) {
+                    double val = deltaRawObjsFlat[flatOffset + m];
+                    if (val > 1e-9) {
+                        hasPos = true;
+                    } else if (val < -1e-9) {
+                        hasNeg = true;
+                    }
+                }
+                if (hasPos && hasNeg) {
+                    tradeOff++;
+                }
+            }
+            this.lastTradeOffCount = tradeOff;
+            this.lastUnanimousCount = numberOfComponents - tradeOff;
+            this.lastSweepPointsCount = 1 + sweepFlips;
+            this.lastExactSweepND = countExactNonDominatedFlat(diagSweepFlat, diagSweepCount);
+            this.lastExactAllMopxND = countExactNonDominatedFlat(diagAllFlat, diagAllCount);
+        }
+    }
+
+    private void recordDiagSweepPoint(double[] pt) {
+        int needed = (diagSweepCount + 1) * numObjectives;
+        if (needed > diagSweepFlat.length) {
+            diagSweepFlat = Arrays.copyOf(diagSweepFlat, Math.max(diagSweepFlat.length << 1, needed));
+        }
+        System.arraycopy(pt, 0, diagSweepFlat, diagSweepCount * numObjectives, numObjectives);
+        diagSweepCount++;
+    }
+
+    private void recordDiagAllPoint(double[] pt) {
+        int needed = (diagAllCount + 1) * numObjectives;
+        if (needed > diagAllFlat.length) {
+            diagAllFlat = Arrays.copyOf(diagAllFlat, Math.max(diagAllFlat.length << 1, needed));
+        }
+        System.arraycopy(pt, 0, diagAllFlat, diagAllCount * numObjectives, numObjectives);
+        diagAllCount++;
+    }
+
+    private int countExactNonDominatedFlat(double[] flat, int count) {
+        if (count <= 0) return 0;
+        if (count > diagNdIdx.length) {
+            diagNdIdx = new int[Math.max(diagNdIdx.length << 1, count)];
+        }
+        final double eps = 1e-9;
+        int ndSize = 0;
+
+        for (int idx = 0; idx < count; idx++) {
+            int pOff = idx * numObjectives;
+            boolean pDominatedOrDup = false;
+
+            int i = 0;
+            while (i < ndSize) {
+                int qOff = diagNdIdx[i] * numObjectives;
+                boolean qBetter = false;
+                boolean pBetter = false;
+                boolean same = true;
+                for (int m = 0; m < numObjectives; m++) {
+                    double diff = flat[pOff + m] - flat[qOff + m];
+                    if (diff > eps) {
+                        pBetter = true;
+                        same = false;
+                    } else if (diff < -eps) {
+                        qBetter = true;
+                        same = false;
+                    }
+                }
+                if (same || (qBetter && !pBetter)) {
+                    pDominatedOrDup = true;
+                    break;
+                } else if (pBetter && !qBetter) {
+                    diagNdIdx[i] = diagNdIdx[--ndSize];
+                } else {
+                    i++;
+                }
+            }
+            if (!pDominatedOrDup) {
+                diagNdIdx[ndSize++] = idx;
+            }
+        }
+        return ndSize;
     }
 
     /**
-     * In-place primitive quicksort to sort component indices in ascending order of transition weights.
-     * Operates directly on pre-allocated primitive arrays with zero memory allocation.
+     * In-place 3-way primitive quicksort with median-of-three pivot and tail-call
+     * elimination on the larger partition. Guarantees O(log q) stack depth and avoids
+     * O(q^2) degradation when many components share identical transition weights (e.g., ties at 0.0).
      *
      * @param indices component indices to sort
      * @param weights transition weights used as sorting keys
@@ -308,33 +495,43 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
      * @param high    ending index
      */
     private void quickSort(int[] indices, double[] weights, int low, int high) {
-        if (low < high) {
-            int pi = partition(indices, weights, low, high);
-            quickSort(indices, weights, low, pi - 1);
-            quickSort(indices, weights, pi + 1, high);
-        }
-    }
+        while (low < high) {
+            int mid = low + ((high - low) >>> 1);
+            if (weights[mid] < weights[low]) swap(indices, weights, low, mid);
+            if (weights[high] < weights[low]) swap(indices, weights, low, high);
+            if (weights[high] < weights[mid]) swap(indices, weights, mid, high);
 
-    /**
-     * Lomuto partition scheme for in-place quicksort.
-     */
-    private int partition(int[] indices, double[] weights, int low, int high) {
-        double pivot = weights[high];
-        int i = low - 1;
-        for (int j = low; j < high; j++) {
-            if (weights[j] <= pivot) {
-                i++;
-                swap(indices, weights, i, j);
+            double pivot = weights[mid];
+            int lt = low;
+            int gt = high;
+            int i = low;
+            while (i <= gt) {
+                double w = weights[i];
+                if (w < pivot) {
+                    swap(indices, weights, lt++, i++);
+                } else if (w > pivot) {
+                    swap(indices, weights, i, gt--);
+                } else {
+                    i++;
+                }
+            }
+
+            // Recurse only on the smaller half; loop on the larger half for O(log q) stack
+            if ((lt - low) < (high - gt)) {
+                quickSort(indices, weights, low, lt - 1);
+                low = gt + 1;
+            } else {
+                quickSort(indices, weights, gt + 1, high);
+                high = lt - 1;
             }
         }
-        swap(indices, weights, i + 1, high);
-        return i + 1;
     }
 
     /**
      * Swaps elements at positions i and j in both indices and weights arrays.
      */
     private void swap(int[] indices, double[] weights, int i, int j) {
+        if (i == j) return;
         int tempIdx = indices[i];
         indices[i] = indices[j];
         indices[j] = tempIdx;

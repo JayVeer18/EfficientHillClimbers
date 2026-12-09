@@ -74,6 +74,7 @@ public class McDrilsMoExperiment implements Process {
     private static final String PROBLEM_CHAR = "P";
     private static final String STEP_SIZE = "step_size";
     private static final String DEBUG_ARGUMENT = "debug";
+    private static final String VERIFY_ARGUMENT = "verify";
     private static final String CROSSOVER_ARGUMENT = "crossover";
     private static final String DELTA_ARGUMENT = "delta";
 
@@ -89,6 +90,21 @@ public class McDrilsMoExperiment implements Process {
     private int numberOfExploredSolutions = 0;
 
     private BufferedWriter tsvWriter;
+    private BufferedWriter crossoverTsvWriter;
+    private TransitionQPartitionCrossover mopxRef;
+    private boolean debugEnabled = false;
+    private boolean crossoverStatsEnabled = false;
+    private long totalCrossoverCalls = 0;
+    private long nonZeroQCrossoverCalls = 0;
+    private long sumQ = 0;
+    private long sumV = 0;
+    private long sumSweepND = 0;
+    private long sumAllMopxND = 0;
+    private int maxQ = 0;
+    private int maxSweepND = 0;
+    private int maxAllMopxND = 0;
+    private long boundQPlus1MinusVViolations = 0;
+    private long boundQPlus1Violations = 0;
     private Options options;
     private CommandLine commandLine;
     private Predicate<?> shouldIStop;
@@ -126,7 +142,8 @@ public class McDrilsMoExperiment implements Process {
             options.addOption(OUT_FILE, true, "Output file");
             options.addOption(EXPLORED_SOLUTIONS, true, "Solutions limit (per weight step)");
             options.addOption(ALGORITHM_SEED_ARGUMENT, true, "Seed");
-            options.addOption(DEBUG_ARGUMENT, false, "Enable full trajectory logging");
+            options.addOption(DEBUG_ARGUMENT, false, "Enable full trajectory & per-crossover TSV logging");
+            options.addOption(VERIFY_ARGUMENT, false, "Verify per-crossover bounds in memory (zero disk I/O)");
             options.addOption(CROSSOVER_ARGUMENT, true, "Crossover operator: [qpx, mopx] (default: qpx)");
             options.addOption(DELTA_ARGUMENT, true, "Micro-sweep delta window (default: 0.0 for full sweep)");
             options.addOption(Option.builder(PROBLEM_CHAR).numberOfArgs(2).valueSeparator().argName("P=V").desc("Properties").build());
@@ -162,6 +179,9 @@ public class McDrilsMoExperiment implements Process {
             archive = new NonDominatedSet(pbf.getN());
             String crossoverName = commandLine.getOptionValue(CROSSOVER_ARGUMENT, "qpx");
 
+            debugEnabled = commandLine.hasOption(DEBUG_ARGUMENT);
+            crossoverStatsEnabled = debugEnabled || commandLine.hasOption(VERIFY_ARGUMENT);
+
             CrossoverInternal crossover;
             if ("mopx".equals(crossoverName)) {
                 TransitionQPartitionCrossover mopx = new TransitionQPartitionCrossover(multiObjPbf);
@@ -169,6 +189,10 @@ public class McDrilsMoExperiment implements Process {
                 if (commandLine.hasOption(DELTA_ARGUMENT)) {
                     mopx.setDelta(Double.parseDouble(commandLine.getOptionValue(DELTA_ARGUMENT)));
                 }
+                if (crossoverStatsEnabled) {
+                    mopx.setStatsEnabled(true);
+                }
+                mopxRef = mopx;
                 crossover = mopx;
             } else if ("qpx".equals(crossoverName)) {
                 QPartitionCrossover qpx = new QPartitionCrossover(multiObjPbf);
@@ -182,13 +206,13 @@ public class McDrilsMoExperiment implements Process {
             crossover.setPrintStream(ps);
             RBallCrossover px = new RBallCrossoverAdaptor(crossover);
 
-            // 3. Setup Trajectory Logging
-            if (commandLine.hasOption(OUT_FILE) && commandLine.hasOption(DEBUG_ARGUMENT)) {
+            // 3. Setup Trajectory & Per-Crossover Logging
+            if (commandLine.hasOption(OUT_FILE) && debugEnabled) {
                 String filename = commandLine.getOptionValue(OUT_FILE);
                 String debugFilename = filename.endsWith(".tsv") ?
                         filename.substring(0, filename.length() - 4) + "_debug.tsv" : filename + "_debug.tsv";
 
-                tsvWriter = new BufferedWriter(new FileWriter(debugFilename, false));
+                tsvWriter = new BufferedWriter(new FileWriter(debugFilename, false), 65536);
 
                 // Dynamically build TSV Header
                 StringBuilder header = new StringBuilder();
@@ -200,6 +224,21 @@ public class McDrilsMoExperiment implements Process {
                 tsvWriter.write(header.toString());
                 tsvWriter.newLine();
                 tsvWriter.flush();
+
+                if (mopxRef != null) {
+                    String crossoverDebugFilename = filename.endsWith(".tsv") ?
+                            filename.substring(0, filename.length() - 4) + "_crossover_debug.tsv"
+                            : filename + "_crossover_debug.tsv";
+                    crossoverTsvWriter = new BufferedWriter(new FileWriter(crossoverDebugFilename, false), 65536);
+
+                    StringBuilder xHeader = new StringBuilder();
+                    for (int i = 1; i <= numObjectives; i++) xHeader.append("L").append(i).append("\t");
+                    xHeader.append("q\tUnanimous_v\tTradeOff_q_minus_v\tBound_q_plus_1_minus_v\tSweepPoints\tExactSweepND\tExactAllMopxND\tWithinBound\tGlobalArchiveSize\tRuntime_ns");
+
+                    crossoverTsvWriter.write(xHeader.toString());
+                    crossoverTsvWriter.newLine();
+                    crossoverTsvWriter.flush();
+                }
             }
 
             // 4. Configuration
@@ -229,6 +268,20 @@ public class McDrilsMoExperiment implements Process {
             if (tsvWriter != null) {
                 tsvWriter.close();
             }
+            if (crossoverTsvWriter != null) {
+                crossoverTsvWriter.close();
+            }
+
+            if (crossoverStatsEnabled && mopxRef != null && totalCrossoverCalls > 0) {
+                double avgQ = (double) sumQ / totalCrossoverCalls;
+                double avgV = (double) sumV / totalCrossoverCalls;
+                double avgSweepND = (double) sumSweepND / totalCrossoverCalls;
+                double avgAllND = (double) sumAllMopxND / totalCrossoverCalls;
+                System.out.printf(Locale.US,
+                        "Crossover Debug Summary: calls=%d (q>0: %d), avgQ=%.2f (max=%d), avgV=%.2f, avgExactSweepND=%.2f (max=%d), avgExactAllMopxND=%.2f (max=%d), violations(ExactSweepND > q+1-v)=%d, violations(ExactSweepND > q+1)=%d%n",
+                        totalCrossoverCalls, nonZeroQCrossoverCalls, avgQ, maxQ, avgV, avgSweepND, maxSweepND,
+                        avgAllND, maxAllMopxND, boundQPlus1MinusVViolations, boundQPlus1Violations);
+            }
 
             // ==========================================================
             // 5. SAVE THE PURE ARCHIVE
@@ -243,6 +296,19 @@ public class McDrilsMoExperiment implements Process {
 
         } catch (Exception e) {
             e.printStackTrace();
+        } finally {
+            try {
+                if (tsvWriter != null) {
+                    tsvWriter.close();
+                }
+            } catch (IOException ignored) {
+            }
+            try {
+                if (crossoverTsvWriter != null) {
+                    crossoverTsvWriter.close();
+                }
+            } catch (IOException ignored) {
+            }
         }
     }
 
@@ -375,6 +441,10 @@ public class McDrilsMoExperiment implements Process {
 
                 RBallEfficientHillClimberSnapshot child = px.recombine(previousSolution, currentSolution);
 
+                if (crossoverStatsEnabled && mopxRef != null) {
+                    recordCrossoverDebugStats(safeWeights);
+                }
+
                 if (child != null) {
                     hillClimb(child);
                     notifyExploredSolution(child);
@@ -476,6 +546,57 @@ public class McDrilsMoExperiment implements Process {
             }
         } catch (IOException e) {
             throw new RuntimeException(e);
+        }
+    }
+
+    private void recordCrossoverDebugStats(double[] activeWeights) {
+        int q = mopxRef.getNumberOfComponents();
+        int v = mopxRef.getLastUnanimousCount();
+        int tradeOff = mopxRef.getLastTradeOffCount();
+        int bound = q + 1 - v;
+        int sweepPts = mopxRef.getLastSweepPointsCount();
+        int exactSweepND = mopxRef.getLastExactSweepND();
+        int exactAllND = mopxRef.getLastExactAllMopxND();
+        boolean withinBound = (numObjectives != 2) || (exactSweepND <= bound);
+
+        totalCrossoverCalls++;
+        if (q > 0) {
+            nonZeroQCrossoverCalls++;
+        }
+        sumQ += q;
+        sumV += v;
+        sumSweepND += exactSweepND;
+        sumAllMopxND += exactAllND;
+        if (q > maxQ) maxQ = q;
+        if (exactSweepND > maxSweepND) maxSweepND = exactSweepND;
+        if (exactAllND > maxAllMopxND) maxAllMopxND = exactAllND;
+        if (numObjectives == 2) {
+            if (exactSweepND > bound) boundQPlus1MinusVViolations++;
+            if (exactSweepND > q + 1) boundQPlus1Violations++;
+        }
+
+        if (crossoverTsvWriter != null) {
+            try {
+                logLineBuffer.setLength(0);
+                for (int i = 0; i < numObjectives; i++) {
+                    logLineBuffer.append(Math.round(activeWeights[i] * 1000.0) / 1000.0).append("\t");
+                }
+                logLineBuffer.append(q).append("\t")
+                        .append(v).append("\t")
+                        .append(tradeOff).append("\t")
+                        .append(bound).append("\t")
+                        .append(sweepPts).append("\t")
+                        .append(exactSweepND).append("\t")
+                        .append(exactAllND).append("\t")
+                        .append(withinBound ? 1 : 0).append("\t")
+                        .append(archive.getSolutions().size()).append("\t")
+                        .append(mopxRef.getLastRuntime());
+
+                crossoverTsvWriter.write(logLineBuffer.toString());
+                crossoverTsvWriter.newLine();
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
         }
     }
 
