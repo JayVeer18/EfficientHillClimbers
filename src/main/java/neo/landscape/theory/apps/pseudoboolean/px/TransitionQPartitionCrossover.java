@@ -81,6 +81,9 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
     // Window limit for transition sweep (0.0: full sweep [0, 1])
     private double delta = 0.0;
 
+    // Optional single-use raw objective vector for the red parent to skip O(m) full re-evaluation
+    private double[] redRawObjsHint = null;
+
     // Optional per-crossover diagnostic statistics (disabled by default for zero overhead)
     private boolean statsEnabled = false;
     private int lastUnanimousCount = 0;
@@ -163,6 +166,22 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
      */
     public void setDelta(double delta) {
         this.delta = delta;
+    }
+
+    /**
+     * Supplies a single-use precomputed unweighted raw objective vector for the {@code red} parent
+     * of the next {@link #recombine(PBSolution, PBSolution)} call.
+     *
+     * <p>
+     * Avoids an O(m) full subfunction scan inside {@link #sweepTransitions(PBSolution)} when the
+     * caller (e.g., McDRILS-MO) has already summed {@code red}'s subfunction evaluations. The hint
+     * is consumed and cleared on the next sweep so direct calls always fall back to exact evaluation.
+     * </p>
+     *
+     * @param rawObjs unweighted objective values of the red parent (length {@code numObjectives}), or {@code null}
+     */
+    public void setRedRawObjsHint(double[] rawObjs) {
+        this.redRawObjsHint = rawObjs;
     }
 
     /**
@@ -300,6 +319,8 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
         // 2. Perform transition sweeps and archive supported non-dominated offspring
         if (archive != null) {
             sweepTransitions(red);
+        } else {
+            redRawObjsHint = null;
         }
 
         lastRuntime = System.nanoTime() - initTime;
@@ -312,7 +333,12 @@ public class TransitionQPartitionCrossover extends PartitionCrossover {
      * @param red the baseline parent solution
      */
     private void sweepTransitions(PBSolution red) {
-        evaluateFullRawObjs(red, bestRawObjs);
+        if (redRawObjsHint != null) {
+            System.arraycopy(redRawObjsHint, 0, bestRawObjs, 0, numObjectives);
+            redRawObjsHint = null;
+        } else {
+            evaluateFullRawObjs(red, bestRawObjs);
+        }
 
         if (statsEnabled) {
             diagSweepCount = 0;

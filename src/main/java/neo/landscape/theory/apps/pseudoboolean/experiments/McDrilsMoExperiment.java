@@ -111,8 +111,10 @@ public class McDrilsMoExperiment implements Process {
     private NonDominatedSet archive;
     private int numObjectives;
 
-    // Zero-Allocation Class Buffer for high-frequency logging
+    // Zero-Allocation Class Buffers for high-frequency logging and archive reporting
     private final StringBuilder logLineBuffer = new StringBuilder(256);
+    private double[] rawObjsBuffer;
+    private int[] mBoundaries;
 
     @Override
     public String getDescription() {
@@ -174,6 +176,14 @@ public class McDrilsMoExperiment implements Process {
                 throw new IllegalArgumentException("Requires MultiObjectiveLandscape");
             MultiObjectiveLandscape multiObjPbf = (MultiObjectiveLandscape) pbf;
             this.numObjectives = multiObjPbf.getNumObjectives();
+            this.rawObjsBuffer = new double[numObjectives];
+            this.mBoundaries = new int[numObjectives];
+            List<Integer> mValues = multiObjPbf.getMValues();
+            int runningM = 0;
+            for (int i = 0; i < numObjectives; i++) {
+                runningM += mValues.get(i);
+                this.mBoundaries[i] = runningM;
+            }
 
             // 2. Setup Archive & Crossover
             archive = new NonDominatedSet(pbf.getN());
@@ -241,12 +251,16 @@ public class McDrilsMoExperiment implements Process {
                 }
             }
 
-            // 4. Configuration
+            // 4. Configuration: build RBall hill-climber topology ONCE and reuse across all weights.
+            // MinimalPerfectHash and subfn incidence depend only on the interaction graph, not on weights.
             Properties rballConfig = new Properties();
             rballConfig.setProperty(RBallEfficientHillClimber.RANDOM_MOVES, "yes");
             rballConfig.setProperty(RBallEfficientHillClimber.R_STRING, commandLine.getOptionValue(RADIUS_ARGUMENT));
             rballConfig.setProperty(RBallEfficientHillClimber.SEED, "" + seed);
             double perturbFactor = Double.parseDouble(commandLine.getOptionValue(MOVES_FACTOR_ARGUMENT));
+
+            RBallEfficientHillClimberForInstanceOf sharedRBallFio = (RBallEfficientHillClimberForInstanceOf)
+                    new RBallEfficientHillClimber(rballConfig).initialize(multiObjPbf);
 
             // ===============================================================
             // N-DIMENSIONAL CENTER-OUT SIMPLEX SWEEP LOGIC
@@ -262,7 +276,7 @@ public class McDrilsMoExperiment implements Process {
             for (int i = 0; i < simplexGrid.size(); i++) {
                 double[] w = simplexGrid.get(i);
                 System.out.printf("Evaluating Target %d/%d: %s\n", i + 1, simplexGrid.size(), Arrays.toString(w));
-                currentSeed = runWeightedDrils(multiObjPbf, w, currentSeed, rballConfig, perturbFactor, px);
+                currentSeed = runWeightedDrils(multiObjPbf, w, currentSeed, sharedRBallFio, perturbFactor, px);
             }
 
             if (tsvWriter != null) {
@@ -376,11 +390,16 @@ public class McDrilsMoExperiment implements Process {
         }
     }
 
+    /**
+     * Executes one weighted DRILS trajectory along the given simplex weight vector.
+     * Reuses the shared {@link RBallEfficientHillClimberForInstanceOf} topology across weights;
+     * updating {@code pbf.setWeights(safeWeights)} takes effect on every newly initialized snapshot.
+     */
     private PBSolution runWeightedDrils(
             MultiObjectiveLandscape pbf,
             double[] weights,
             PBSolution startSolution,
-            Properties rballConfig,
+            RBallEfficientHillClimberForInstanceOf rballfio,
             double perturbFactor,
             RBallCrossover px) {
 
@@ -398,9 +417,6 @@ public class McDrilsMoExperiment implements Process {
         }
 
         pbf.setWeights(safeWeights);
-
-        RBallEfficientHillClimberForInstanceOf rballfio = (RBallEfficientHillClimberForInstanceOf)
-                new RBallEfficientHillClimber(rballConfig).initialize(pbf);
 
         // Reset the budget locally for THIS specific weight
         numberOfExploredSolutions = 0;
@@ -437,6 +453,12 @@ public class McDrilsMoExperiment implements Process {
                 if (currentSolution.getSolutionQuality() > bestQualityOfRun) {
                     bestQualityOfRun = currentSolution.getSolutionQuality();
                     bestOfRun = new PBSolution(currentSolution.getSolution());
+                }
+
+                // Pass currentSolution's just-computed unweighted objectives as a single-use hint
+                // so MOPX skips its O(m) full red-parent evaluation inside sweepTransitions.
+                if (mopxRef != null) {
+                    mopxRef.setRedRawObjsHint(rawObjsBuffer);
                 }
 
                 RBallEfficientHillClimberSnapshot child = px.recombine(previousSolution, currentSolution);
@@ -493,24 +515,28 @@ public class McDrilsMoExperiment implements Process {
         return rball;
     }
 
+    /**
+     * Recovers unweighted raw objectives from a snapshot's cached subfunction evaluations,
+     * reports them to the global archive (and optional debug log), and leaves them in
+     * {@link #rawObjsBuffer} for immediate reuse.
+     */
     private void notifyExploredSolution(RBallEfficientHillClimberSnapshot exploredSolution) {
         numberOfExploredSolutions++;
         double quality = exploredSolution.getSolutionQuality();
 
         MultiObjectiveLandscape problem = (MultiObjectiveLandscape) exploredSolution.getProblem();
         double[] currentWeights = problem.getWeights();
-        List<Integer> mValues = problem.getMValues();
 
         // Using the standard framework method
         Double[] subfnsEvals = exploredSolution.getSubfnsEvals();
 
-        double[] rawObjs = new double[numObjectives];
+        double[] rawObjs = this.rawObjsBuffer;
         int skip = 0;
 
         // Dynamically sum the evaluations for N distinct objectives
         for (int i = 0; i < numObjectives; i++) {
             double weightedObj = 0;
-            int limit = skip + mValues.get(i);
+            int limit = mBoundaries[i];
 
             // Raw for-loop replacing the Stream API
             for (int j = skip; j < limit; j++) {
@@ -519,7 +545,7 @@ public class McDrilsMoExperiment implements Process {
 
             // Safe division: currentWeights[i] is guaranteed >= 0.00495 by Epsilon-Augmented Regularization
             rawObjs[i] = (currentWeights[i] > 1e-9) ? weightedObj / currentWeights[i] : 0.0;
-            skip += mValues.get(i);
+            skip = limit;
         }
 
         archive.reportSolutionToArchive(rawObjs);

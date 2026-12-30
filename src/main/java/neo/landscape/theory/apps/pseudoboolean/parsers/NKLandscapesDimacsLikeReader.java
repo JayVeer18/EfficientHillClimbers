@@ -6,6 +6,13 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.Reader;
 
+/**
+ * Parses DIMACS-like NK-landscape instance files ({@code p NK n k [q] [m]} followed by
+ * {@code m ...} masks and subfunction lookup tables).
+ *
+ * <p>Uses zero-regex whitespace scanning to avoid {@code String.split} overhead on
+ * million-variable instances.</p>
+ */
 public class NKLandscapesDimacsLikeReader extends NKLandscapesAbstractReader {
 
     private BufferedReader reader;
@@ -113,13 +120,24 @@ public class NKLandscapesDimacsLikeReader extends NKLandscapesAbstractReader {
     }
 
     private void parseSubfunctionValue(int subfunction, String line) {
-        String[] tokens = line.split("\\s+");
-
         int twoToK = 1 << instance.getK();
         double[] table = instance.getSubFunctions()[subfunction];
+        int len = line.length();
+        int pos = 0;
 
         for (int i = 0; i < twoToK; i++) {
-            table[i] = Double.parseDouble(tokens[i]);
+            while (pos < len && line.charAt(pos) <= ' ') {
+                pos++;
+            }
+            int start = pos;
+            while (pos < len && line.charAt(pos) > ' ') {
+                pos++;
+            }
+            if (start == pos) {
+                throw new IllegalArgumentException(
+                        "Expected " + twoToK + " values for subfunction " + subfunction + " in line: " + line);
+            }
+            table[i] = Double.parseDouble(line.substring(start, pos));
         }
     }
 
@@ -129,11 +147,23 @@ public class NKLandscapesDimacsLikeReader extends NKLandscapesAbstractReader {
                     "Expecting mask of subfunction (line starting with 'm') and found: " + line);
         }
 
-        String[] tokens = line.substring(1).trim().split("\\s+");
         int[] mask = instance.getMasks()[subfunction];
+        int len = line.length();
+        int pos = 1; // skip leading 'm'
 
-        for (int i = instance.getK() - 1, j = 0; i >= 0; i--, j++) {
-            mask[i] = Integer.parseInt(tokens[j]);
+        for (int i = instance.getK() - 1; i >= 0; i--) {
+            while (pos < len && line.charAt(pos) <= ' ') {
+                pos++;
+            }
+            int start = pos;
+            while (pos < len && line.charAt(pos) > ' ') {
+                pos++;
+            }
+            if (start == pos) {
+                throw new IllegalArgumentException(
+                        "Expected " + instance.getK() + " variable indices for subfunction " + subfunction + " in line: " + line);
+            }
+            mask[i] = Integer.parseInt(line.substring(start, pos));
         }
     }
 }
